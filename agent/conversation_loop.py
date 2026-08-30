@@ -594,6 +594,102 @@ def _ollama_context_limit_error(agent: Any, request_tokens: int) -> Optional[str
     )
 
 
+# Default context-window sizes that local runtimes fall back to when a request
+# carries no effective context override.
+_CONTEXT_TRUNCATION_CAPS = (1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072)
+# Providers report a few tokens past the window they clamped to.
+_CONTEXT_TRUNCATION_SLACK = 64
+
+
+def _warn_if_context_truncated(agent: Any, prompt_tokens: int) -> bool:
+    """Warn once when the provider looks like it is silently truncating.
+
+    Some OpenAI-compatible servers — notably a local Ollama reached over its
+    ``/v1`` endpoint — ignore every client-side context hint
+    (``options.num_ctx``, a top-level ``num_ctx``,
+    ``extra_body.options.num_ctx``) and clamp the request to their own default
+    window. The call still succeeds, so the only user-visible symptom is that
+    the model appears to lose its memory: the oldest turns are dropped and
+    ``prompt_tokens`` stays pinned at the cap however long the chat runs.
+
+    Three signals must hold together, which makes this effectively
+    false-positive free:
+
+    * the identical ``prompt_tokens`` on two consecutive API calls — a real
+      conversation cannot repeat a count verbatim, because every turn appends
+      at least one new message;
+    * that value sitting on a known default-window boundary;
+    * the agent expecting a substantially larger window than that boundary.
+
+    Returns True when the warning fired.
+    """
+    prev = getattr(agent, "_prev_api_prompt_tokens", None)
+    repeats = (
+        getattr(agent, "_api_prompt_token_repeats", 0) + 1
+        if prev == prompt_tokens
+        else 0
+    )
+    try:
+        agent._prev_api_prompt_tokens = prompt_tokens
+        agent._api_prompt_token_repeats = repeats
+    except Exception:
+        pass
+    # Needs to be seen at least twice in a row before we say anything.
+    if repeats < 1 or not isinstance(prompt_tokens, int) or prompt_tokens <= 0:
+        return False
+
+    hit_cap = None
+    for cap in _CONTEXT_TRUNCATION_CAPS:
+        if cap <= prompt_tokens <= cap + _CONTEXT_TRUNCATION_SLACK:
+            hit_cap = cap
+            break
+    if hit_cap is None:
+        return False
+
+    # The window the agent believes it has.
+    expected = 0
+    for value in (
+        getattr(agent, "_ollama_num_ctx", None),
+        getattr(agent, "context_length", None),
+        getattr(getattr(agent, "context_compressor", None), "context_length", None),
+    ):
+        if isinstance(value, int) and value > expected:
+            expected = value
+    if expected < hit_cap * 4:
+        # Nothing suspicious: the agent never expected much more than this.
+        return False
+
+    if getattr(agent, "_context_truncation_warned", False):
+        return False
+    try:
+        agent._context_truncation_warned = True
+    except Exception:
+        pass
+
+    logger.warning(
+        "Provider context looks silently truncated: prompt_tokens=%d repeated "
+        "verbatim across API calls and sits on the %d default-window boundary, "
+        "but this agent expects about %d tokens (model=%s provider=%s "
+        "base_url=%s). The provider is most likely ignoring the requested "
+        "context size and clamping to its own default, which discards the "
+        "oldest turns — conversation history will appear to vanish. For a "
+        "local Ollama reached over the OpenAI-compatible /v1 endpoint, "
+        "client-side num_ctx is ignored: set it server-side with "
+        "`PARAMETER num_ctx %d` in the Modelfile (client-side "
+        "`model.ollama_num_ctx` only takes effect over the native /api/chat "
+        "path). session=%s",
+        prompt_tokens,
+        hit_cap,
+        expected,
+        getattr(agent, "model", "") or "unknown",
+        getattr(agent, "provider", "") or "unknown",
+        getattr(agent, "base_url", "") or "unknown",
+        max(expected, MINIMUM_CONTEXT_LENGTH),
+        getattr(agent, "session_id", None) or "none",
+    )
+    return True
+
+
 def _ra():
     """Lazy reference to ``run_agent`` so callers can patch
     ``run_agent.handle_function_call`` / ``run_agent._set_interrupt`` /
@@ -4328,6 +4424,14 @@ def run_conversation(
                         prompt_tokens, completion_tokens, total_tokens,
                         api_duration, _cache_pct,
                     )
+
+                    # Detect providers that silently clamp the request to a
+                    # default context window — the oldest turns get dropped and
+                    # the model looks like it lost its memory. Never fatal.
+                    try:
+                        _warn_if_context_truncated(agent, prompt_tokens)
+                    except Exception:  # pragma: no cover - observability only
+                        pass
 
                     # On the MoA path, agent.model/provider are the virtual
                     # preset name ("closed") and "moa", which have no pricing
